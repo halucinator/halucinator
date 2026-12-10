@@ -128,12 +128,12 @@ def test_faulted_without_pc_omits_fault_pc():
 
 
 def test_optional_markers_absent_until_observed():
-    # reached_main / watchdog_resets are omitted (not a sentinel) until recorded,
+    # reached_main / reset_requested are omitted (not a sentinel) until recorded,
     # so a strict comparison never mistakes "not instrumented" for a value.
     m = RunOutcome().mark_completed(True).as_markers()
-    assert "reached_main" not in m and "watchdog_resets" not in m
+    assert "reached_main" not in m and "reset_requested" not in m
     assert RunOutcome().record_reached_main(False).as_markers()["reached_main"] is False
-    assert RunOutcome().record_watchdog_reset().as_markers()["watchdog_resets"] == 1
+    assert RunOutcome().record_reset_request().as_markers()["reset_requested"] is True
 
 
 # -- integration: outcome drives the oracle ----------------------------------

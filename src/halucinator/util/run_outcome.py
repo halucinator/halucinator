@@ -4,7 +4,7 @@
 
 The firmware was written and tested against the real device, so its own reaction
 to a run is a built-in spec of expected peripheral behaviour: did it reach its
-main loop, or did it fault / reset / spin on a watchdog? Two runs can make the
+main loop, or did it fault / request a reset / spin? Two runs can make the
 *same* MMIO access sequence yet differ here -- one reaches main, the other faults
 -- and the access-sequence oracle (:mod:`halucinator.util.trace_canon`) cannot
 see that difference. This one can.
@@ -33,7 +33,7 @@ from halucinator.util.trace_canon import write_outcome
 # Markers safe to compare in a cross-backend differential: those the run loop
 # observes and that mean the same thing on any engine. ``fault_pc``/``fault_reason``
 # are backend-specific (one engine's pc/errno need not match another's for the same
-# firmware behaviour) and ``reached_main``/``watchdog_resets`` are optional
+# firmware behaviour) and ``reached_main``/``reset_requested`` are optional
 # instrumentation, so all four are excluded. The differential oracle projects to
 # this set (see trace_capture.compare_runs), the way it projects ``pc`` out of
 # events; --strict-outcome drops the projection and compares every *shared* marker.
@@ -47,7 +47,7 @@ class RunOutcome:
     ``completed`` means the run reached its instruction budget without faulting;
     a fault sets it ``False`` (a fault is definitively a non-completion), so
     ``completed`` is a definite fact for any run that faulted or finished.
-    ``reached_main`` and ``watchdog_resets`` are optional instrumentation and
+    ``reached_main`` and ``reset_requested`` are optional instrumentation and
     stay ``None`` ("not observed") until recorded; :meth:`as_markers` omits them
     while unobserved rather than emitting a sentinel.
     """
@@ -56,7 +56,10 @@ class RunOutcome:
     fault_pc: Optional[int] = None
     fault_reason: Optional[str] = None
     reached_main: Optional[bool] = None
-    watchdog_resets: Optional[int] = None
+    # the firmware asked the core to reset (Cortex-M AIRCR SYSRESETREQ/VECTRESET)
+    # -- where a software reset and a watchdog-driven NVIC_SystemReset both land.
+    # A vendor watchdog's own expiry is not observable without a model of it.
+    reset_requested: Optional[bool] = None
     completed: Optional[bool] = None
 
     # -- collection ----------------------------------------------------------
@@ -75,8 +78,8 @@ class RunOutcome:
         self.reached_main = bool(reached)
         return self
 
-    def record_watchdog_reset(self) -> "RunOutcome":
-        self.watchdog_resets = (self.watchdog_resets or 0) + 1
+    def record_reset_request(self, requested: bool = True) -> "RunOutcome":
+        self.reset_requested = bool(requested)
         return self
 
     def mark_completed(self, completed: bool = True) -> "RunOutcome":
@@ -109,7 +112,7 @@ class RunOutcome:
         ``faulted`` is always present. Everything else is emitted only once
         observed: ``completed`` once the harness declares it,
         ``fault_pc``/``fault_reason`` only for a faulted run that captured them,
-        and ``reached_main``/``watchdog_resets`` only when instrumented. An absent
+        and ``reached_main``/``reset_requested`` only when instrumented. An absent
         marker therefore means "not observed", and the diff treats it as unknown
         (compares only the intersection) rather than comparing a sentinel.
         """
@@ -123,8 +126,8 @@ class RunOutcome:
                 markers["fault_reason"] = self.fault_reason
         if self.reached_main is not None:
             markers["reached_main"] = bool(self.reached_main)
-        if self.watchdog_resets is not None:
-            markers["watchdog_resets"] = int(self.watchdog_resets)
+        if self.reset_requested is not None:
+            markers["reset_requested"] = bool(self.reset_requested)
         return markers
 
     def persist(self, db_path: str) -> None:

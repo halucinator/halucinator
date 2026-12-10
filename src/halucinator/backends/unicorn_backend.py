@@ -543,6 +543,12 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
         # address ONCE without stopping. Used to step over a breakpoint after
         # an observe-only (non-intercept) bp_handler so the real function runs.
         self._skip_bp_once: Optional[int] = None
+        # Firmware reset request (see the AIRCR hook in init()): None where it is
+        # not observed (non-Cortex-M), False/True once the hook is installed.
+        # stop_on_reset (HAL_STOP_ON_RESET=1) ends the run there instead of
+        # letting the firmware spin waiting for a reboot that never comes.
+        self.reset_requested: Optional[bool] = None
+        self.stop_on_reset = os.environ.get("HAL_STOP_ON_RESET") == "1"
         # Set by _maybe_handle_exc_return: a Cortex-M exception return redirected
         # PC and emu_stop'd to force a restart at the restored PC. cont() must
         # treat that internal stop as "resume", NOT as a breakpoint/external
@@ -936,6 +942,30 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                     self._pendsv_pending = False
             self._uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, _icsr_write,
                               begin=0xE000ED04, end=0xE000ED07)
+
+            # SCB->AIRCR (0xE000ED0C): a word write keyed with VECTKEY 0x05FA
+            # and SYSRESETREQ (bit2) or VECTRESET (bit0) asks the core to
+            # reset -- NVIC_SystemReset, and so most watchdog/assert recovery
+            # paths. The PPB is plain RAM here, so the firmware would spin
+            # forever after it; record the request (a firmware-observable run
+            # outcome) and, with stop_on_reset, end the run on it. A keyed
+            # write without those bits (priority grouping) is not a reset.
+            self.reset_requested = False
+
+            def _aircr_write(uc, access, addr, size, value, ud):  # noqa: ANN001
+                value &= 0xFFFFFFFF
+                if (addr != 0xE000ED0C or size != 4
+                        or (value >> 16) != 0x05FA or not value & 0x5):
+                    return
+                self.reset_requested = True
+                if self.stop_on_reset:
+                    self._stopped = True
+                    try:
+                        uc.emu_stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, _aircr_write,
+                              begin=0xE000ED0C, end=0xE000ED0F)
 
         # Breakpoint detection. Default: ONE global per-instruction UC_HOOK_CODE
         # checks every PC against the breakpoint set. With HAL_FAST_BP=1 and no
@@ -3172,7 +3202,12 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                 self._det_insns = 0
                 if self._det_irq not in self._pending_irqs:
                     self._pending_irqs.append(self._det_irq)
-            if self._pending_irqs:
+            # A reset-request stop (HAL_STOP_ON_RESET) ends the run: do not
+            # deliver an IRQ that a timer thread happened to queue meanwhile,
+            # or its ISR's MMIO lands in the trace after the reset, timing-
+            # dependently. (Breakpoint stops keep delivering, as before.)
+            if self._pending_irqs and not (self._stopped and self.stop_on_reset
+                                           and self.reset_requested):
                 continue
             # x86 runs in bounded chunks: a clean return means the chunk's
             # instruction count was reached, NOT that emulation is done.

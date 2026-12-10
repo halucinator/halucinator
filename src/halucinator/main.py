@@ -1356,6 +1356,10 @@ def _emulate_with_unicorn_backend(
             record_outcome = True
         raise
     finally:
+        # None (not observed) on backends/arches without the AIRCR hook.
+        _reset = getattr(backend, "reset_requested", None)
+        if _reset is not None:
+            outcome.record_reset_request(_reset)
         _shutdown()
         # Persist the firmware-observable outcome next to the MMIO trace, under
         # the same HAL_MMIO_TRACE opt-in as recording (firmware-as-its-own-oracle),
@@ -1478,6 +1482,13 @@ def _in_process_dispatch_loop(backend: "HalBackend",
     while True:
         raw_pc = backend.read_register("pc")
         pc = raw_pc & ~1  # mask Thumb bit on ARM
+        if (getattr(backend, "stop_on_reset", False)
+                and getattr(backend, "reset_requested", None)):
+            # HAL_STOP_ON_RESET: the firmware asked to reset; the run ends here
+            # (checked before this loop's IRQ re-entry below, which would
+            # resume it; cont() likewise skips IRQ delivery on a reset stop).
+            log.info("Firmware requested a reset at 0x%x; stopping", pc)
+            return
         if (reach is not None and not reach.hit
                 and (raw_pc & reach.mask) == reach.addr):
             reach.hit = True
