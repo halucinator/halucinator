@@ -279,3 +279,19 @@ def test_return_into_an_it_block_keeps_its_conditions(outer_exc):
     `addeq r2` still executes and `addne r3` still does not, as on silicon.
     Restoring through APSR would clear ITSTATE and run both (1, 1, 1)."""
     assert _run_it(outer_exc) == (1, 1, 0)
+
+
+def test_entry_stacks_itstate_and_clears_it_for_the_handler():
+    """The other half of the IT rule: the exception entry stacks ITSTATE in
+    the frame and the handler starts with it clear, so its own instructions
+    are not run under the interrupted block's conditions."""
+    b = _backend(17)
+    xpsr = b._uc.reg_read(_A.UC_ARM_REG_XPSR)
+    b._uc.reg_write(_A.UC_ARM_REG_XPSR, xpsr | (1 << 30) | _IT_AFTER_FIRST)
+    b._apply_pending_irq(_INNER_IRQ)
+    frame = _words(b, b._uc.reg_read(_A.UC_ARM_REG_MSP), 8)
+    assert frame[7] & _IT_AFTER_FIRST == _IT_AFTER_FIRST
+    now = b._uc.reg_read(_A.UC_ARM_REG_XPSR)
+    assert now & ((3 << 25) | (0x3F << 10)) == 0
+    assert now & (1 << 30), "the entry must not touch the flags"
+    assert _ipsr(b) == 16 + _INNER_IRQ

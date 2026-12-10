@@ -3502,6 +3502,16 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                 pass
         self.write_register("lr", exc_ret)
         self._uc.reg_write(_A.UC_ARM_REG_IPSR, exc_num)    # -> handler mode (MSP)
+        # The entry clears EPSR.IT/ICI (ARMv7-M B1.5.6): the frame above keeps
+        # the interrupted `it` block's state for the return, and the handler
+        # itself starts unconditional. Without this its first instructions ran
+        # under the interrupted block's conditions.
+        _it_bits = (3 << 25) | (0x3F << 10)
+        xpsr_now = self._uc.reg_read(_A.UC_ARM_REG_XPSR)
+        if xpsr_now & _it_bits:
+            self._uc.reg_write(getattr(_A, "UC_ARM_REG_XPSR_NZCVQG",
+                                       _A.UC_ARM_REG_XPSR),
+                               xpsr_now & ~_it_bits)
         if self._m_manual_bank and in_thread:
             # SPSEL is frozen, so the IPSR write above did not necessarily move
             # the banks the way hardware would. We are in handler mode now,
