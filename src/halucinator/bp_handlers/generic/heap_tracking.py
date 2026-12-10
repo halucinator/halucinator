@@ -1,9 +1,9 @@
 """Module to track buffer overflows"""
 from __future__ import annotations
 
-import random
 from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
+from halucinator.util import conformance
 from halucinator.peripheral_models import canary
 from halucinator.bp_handlers.bp_handler import BPHandler, bp_handler
 
@@ -174,7 +174,10 @@ class Alloc(BPHandler):
             )  # put the bp numbers where free can access it later
         else:
             bit_size = item_size * 8
-            cookie = random.randint(
+            # conformance.rng() is the process-wide random module in a normal
+            # run and a seeded RNG under HAL_CONFORMANCE=1, so the canary cookie
+            # written into guest memory is reproducible in a conformance run.
+            cookie = conformance.rng().randint(
                 0, (2**bit_size) - 1
             )  # max value for a n byte number
             qemu.write_memory(src, item_size, cookie, num_words=1, raw=False)

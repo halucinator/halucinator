@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional, Tuple, Type, TypeVar, cast
 import yaml
 import zmq
 
+from halucinator.util import conformance
+
 log = logging.getLogger(__name__)
 
 # pylint: disable=global-statement
@@ -230,6 +232,14 @@ def inject_irq_deferred(irq_num: int = 1) -> None:
     contexts those callers use.
     """
     if __QEMU is None:
+        return
+    if conformance.sync_irq():
+        # Conformance mode: deliver synchronously on the calling thread so the
+        # IRQ lands at a deterministic program counter instead of wherever the
+        # async worker happens to run. Safe only for an in-process backend
+        # (no QMP/GDB), which is what a conformance run uses -- the async path
+        # exists purely to dodge a QMP/GDB deadlock an in-process run cannot hit.
+        inject_irq(irq_num)
         return
     if __IRQ_WORKER is None or not __IRQ_WORKER.is_alive():
         inject_irq(irq_num)

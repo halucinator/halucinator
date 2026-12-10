@@ -543,6 +543,12 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
         # address ONCE without stopping. Used to step over a breakpoint after
         # an observe-only (non-intercept) bp_handler so the real function runs.
         self._skip_bp_once: Optional[int] = None
+        # Firmware reset request (see the AIRCR hook in init()): None where it is
+        # not observed (non-Cortex-M), False/True once the hook is installed.
+        # stop_on_reset (HAL_STOP_ON_RESET=1) ends the run there instead of
+        # letting the firmware spin waiting for a reboot that never comes.
+        self.reset_requested: Optional[bool] = None
+        self.stop_on_reset = os.environ.get("HAL_STOP_ON_RESET") == "1"
         # Set by _maybe_handle_exc_return: a Cortex-M exception return redirected
         # PC and emu_stop'd to force a restart at the restored PC. cont() must
         # treat that internal stop as "resume", NOT as a breakpoint/external
@@ -937,6 +943,30 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
             self._uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, _icsr_write,
                               begin=0xE000ED04, end=0xE000ED07)
 
+            # SCB->AIRCR (0xE000ED0C): a word write keyed with VECTKEY 0x05FA
+            # and SYSRESETREQ (bit2) or VECTRESET (bit0) asks the core to
+            # reset -- NVIC_SystemReset, and so most watchdog/assert recovery
+            # paths. The PPB is plain RAM here, so the firmware would spin
+            # forever after it; record the request (a firmware-observable run
+            # outcome) and, with stop_on_reset, end the run on it. A keyed
+            # write without those bits (priority grouping) is not a reset.
+            self.reset_requested = False
+
+            def _aircr_write(uc, access, addr, size, value, ud):  # noqa: ANN001
+                value &= 0xFFFFFFFF
+                if (addr != 0xE000ED0C or size != 4
+                        or (value >> 16) != 0x05FA or not value & 0x5):
+                    return
+                self.reset_requested = True
+                if self.stop_on_reset:
+                    self._stopped = True
+                    try:
+                        uc.emu_stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, _aircr_write,
+                              begin=0xE000ED0C, end=0xE000ED0F)
+
         # Breakpoint detection. Default: ONE global per-instruction UC_HOOK_CODE
         # checks every PC against the breakpoint set. With HAL_FAST_BP=1 and no
         # per-instruction feature living inside _code_hook (the RAM-spin breaker
@@ -1027,6 +1057,18 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                     pc = uc.reg_read(self._reg_map.get("pc"))
                     lr_reg = self._reg_map.get("lr")
                     lr = uc.reg_read(lr_reg) if lr_reg else 0
+                    # On UC_HOOK_MEM_READ unicorn passes value=0 for every
+                    # read: the datum is only carried by
+                    # UC_HOOK_MEM_READ_AFTER, which unicorn 2.1's hook_add
+                    # rejects (UC_ERR_ARG). This hook runs before the load
+                    # samples memory, so read the datum the guest is about
+                    # to take, in the target's byte order.
+                    try:
+                        value = int.from_bytes(
+                            uc.mem_read(addr, size),
+                            "big" if self._is_be else "little")
+                    except Exception:  # noqa: BLE001
+                        value = -1
                     self._read_uninit[addr] = (pc, lr, size, value)
                     log.error("UNINIT-READ: 0x%08x (size %d, value=0x%x) "
                               "from PC=0x%08x lr=0x%08x",
@@ -2687,6 +2729,14 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
             return
         self._per_bp_hooks[a] = self._uc.hook_add(
             unicorn.UC_HOOK_CODE, self._code_hook, begin=a, end=a)
+        # unicorn compiles a code hook into a block only when it translates
+        # it: a breakpoint on code that already ran was never hit. Drop the
+        # translations of the blocks that contain the address (not the whole
+        # cache), so the next pass re-translates them with the hook.
+        try:
+            self._uc.ctl_remove_cache(a, a + 4)
+        except Exception:  # noqa: BLE001 — older unicorn without ctl
+            pass
 
     def set_breakpoint(self, addr: int, hardware: bool = False,
                        temporary: bool = False) -> int:
@@ -3152,7 +3202,12 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                 self._det_insns = 0
                 if self._det_irq not in self._pending_irqs:
                     self._pending_irqs.append(self._det_irq)
-            if self._pending_irqs:
+            # A reset-request stop (HAL_STOP_ON_RESET) ends the run: do not
+            # deliver an IRQ that a timer thread happened to queue meanwhile,
+            # or its ISR's MMIO lands in the trace after the reset, timing-
+            # dependently. (Breakpoint stops keep delivering, as before.)
+            if self._pending_irqs and not (self._stopped and self.stop_on_reset
+                                           and self.reset_requested):
                 continue
             # x86 runs in bounded chunks: a clean return means the chunk's
             # instruction count was reached, NOT that emulation is done.
@@ -3502,6 +3557,16 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                 pass
         self.write_register("lr", exc_ret)
         self._uc.reg_write(_A.UC_ARM_REG_IPSR, exc_num)    # -> handler mode (MSP)
+        # The entry clears EPSR.IT/ICI (ARMv7-M B1.5.6): the frame above keeps
+        # the interrupted `it` block's state for the return, and the handler
+        # itself starts unconditional. Without this its first instructions ran
+        # under the interrupted block's conditions.
+        _it_bits = (3 << 25) | (0x3F << 10)
+        xpsr_now = self._uc.reg_read(_A.UC_ARM_REG_XPSR)
+        if xpsr_now & _it_bits:
+            self._uc.reg_write(getattr(_A, "UC_ARM_REG_XPSR_NZCVQG",
+                                       _A.UC_ARM_REG_XPSR),
+                               xpsr_now & ~_it_bits)
         if self._m_manual_bank and in_thread:
             # SPSEL is frozen, so the IPSR write above did not necessarily move
             # the banks the way hardware would. We are in handler mode now,
@@ -3697,6 +3762,7 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                               begin=_ISEN0, end=_ISEN0 + 0x10 - 1)
             self._uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, _icenabler_write,
                               begin=_ICEN0, end=_ICEN0 + 0x10 - 1)
+
     def _effective_vtor(self) -> int:
         """The vector base the firmware is actually using, if discoverable.
 
@@ -4180,10 +4246,35 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
             # to thread mode -- as a garbage EXC_RETURN out of the firmware's
             # own SVC handler.
             self._uc.reg_write(active, thread_sp)
-        self.write_register("cpsr", frame[7])  # restores the APSR flags
-        # ...but NOT the exception number. Unicorn's CPSR write does not touch
-        # `env->v7m.exception` on an M-profile core, so IPSR has to be written
-        # explicitly -- for BOTH kinds of return, not just the thread one.
+        # Restore the stacked xPSR through UC_ARM_REG_XPSR, NOT CPSR or APSR.
+        #
+        # A CPSR write on unicorn's M-profile core goes through QEMU's
+        # A-profile cpsr_write: the low five bits of the stacked xPSR -- the
+        # exception number being returned to -- are taken as a CPSR *mode*,
+        # and SP and LR (and r8-r12 for 0x11, "FIQ") are switched to that
+        # mode's banked copies, which are zero. A handler-mode return into
+        # exception 16, 17, 18, 23, 27, 31, 48, 49, ... therefore zeroed SP and
+        # LR right after they were restored above. Firmware that runs `svc` in
+        # the handler of such an exception (17, 18, ...) and lets
+        # higher-priority interrupts nest there derailed on it: the
+        # handler pushed onto address 0 and later returned to PC 0.
+        #
+        # An APSR write does not bank, but it restores only NZCVQ and drops
+        # the IT/ICI state, so an exception taken inside an `it` block
+        # would resume with the remaining instructions unconditional. An XPSR
+        # write restores NZCVQ, T and IT/ICI and banks nothing; the _NZCVQG
+        # form of it also restores the GE bits (Cortex-M4/M7/M33 DSP), which
+        # plain UC_ARM_REG_XPSR leaves alone.
+        #
+        # Its exception field is the one thing it must NOT change here: IPSR is
+        # set explicitly below, with the thread-mode and synthetic-frame rules,
+        # so keep the current exception number for now.
+        ipsr_now = self._uc.reg_read(_A.UC_ARM_REG_IPSR) & 0x1FF
+        self._uc.reg_write(getattr(_A, "UC_ARM_REG_XPSR_NZCVQG",
+                                   _A.UC_ARM_REG_XPSR),
+                           (frame[7] & ~0x1FF) | ipsr_now)
+        # The exception number is restored explicitly -- for BOTH kinds of
+        # return, not just the thread one.
         #
         # Getting only the thread case right is a silent, long-lived error. A
         # nested exception unwinding into the handler it preempted
