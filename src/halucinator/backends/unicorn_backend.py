@@ -1027,6 +1027,18 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
                     pc = uc.reg_read(self._reg_map.get("pc"))
                     lr_reg = self._reg_map.get("lr")
                     lr = uc.reg_read(lr_reg) if lr_reg else 0
+                    # On UC_HOOK_MEM_READ unicorn passes value=0 for every
+                    # read: the datum is only carried by
+                    # UC_HOOK_MEM_READ_AFTER, which unicorn 2.1's hook_add
+                    # rejects (UC_ERR_ARG). This hook runs before the load
+                    # samples memory, so read the datum the guest is about
+                    # to take, in the target's byte order.
+                    try:
+                        value = int.from_bytes(
+                            uc.mem_read(addr, size),
+                            "big" if self._is_be else "little")
+                    except Exception:  # noqa: BLE001
+                        value = -1
                     self._read_uninit[addr] = (pc, lr, size, value)
                     log.error("UNINIT-READ: 0x%08x (size %d, value=0x%x) "
                               "from PC=0x%08x lr=0x%08x",
