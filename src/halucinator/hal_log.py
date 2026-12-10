@@ -25,7 +25,12 @@ def setLogConfig():
     hal_log = getHalLogger()
     if path.isfile(LOG_CONFIG_NAME):
         hal_log.info("USING LOGGING CONFIG From: %s" % LOG_CONFIG_NAME)
-        logging.config.fileConfig(fname=LOG_CONFIG_NAME, disable_existing_loggers=True)
+        # disable_existing_loggers=False, as in the default branch below.
+        # Every halucinator module binds `log = logging.getLogger(__name__)`
+        # at import time, before this runs, so True disabled every
+        # `halucinator.*` logger that the file does not name (or name a
+        # parent of) -- errors included. The file's levels still apply.
+        logging.config.fileConfig(fname=LOG_CONFIG_NAME, disable_existing_loggers=False)
     else:  # Default logging
         hal_log.info("USING DEFAULT LOGGING CONFIG")
         hal_log.info("This behavior can be overwritten by defining %s"% LOG_CONFIG_NAME)
