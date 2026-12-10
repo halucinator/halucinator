@@ -1309,18 +1309,152 @@ def _emulate_with_unicorn_backend(
                 "with --restore %s", p, p.stat().st_size, b.regs.pc, p)
 
     log.info("Letting Unicorn Run (direct backend)")
+    from halucinator.util.run_outcome import RunOutcome
+    outcome = RunOutcome()
+    record_outcome = False
+    reach = _arm_reach_watch(backend, config, snapshot_addr, restore)
+    if reach is not None:
+        outcome.record_reached_main(False)   # instrumented: False until hit
+    snapshot_taken = []
+    if on_snapshot is not None:
+        _save = on_snapshot
+
+        def on_snapshot(b: "HalBackend") -> None:  # noqa: F811
+            snapshot_taken.append(True)
+            _save(b)
     try:
-        _in_process_dispatch_loop(backend, snapshot_at=snapshot_addr,
-                                  on_snapshot=on_snapshot)
+        _in_process_dispatch_loop(
+            backend, snapshot_at=snapshot_addr, on_snapshot=on_snapshot,
+            reach=reach,
+            on_reach=lambda _b: outcome.record_reached_main(True))
+        if snapshot_taken and reach is not None and not reach.hit:
+            # snapshot-then-exit stopped the run on purpose before main: that is
+            # "not observed", not "never reached".
+            outcome.reached_main = None
+        # The loop returned: the firmware stopped without a CPU fault. We do NOT
+        # claim `completed` -- this loop has no instruction budget and also
+        # returns on a derail/snapshot-exit -- only the reliable fact (faulted is
+        # False) that no fault was observed.
+        record_outcome = True
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        # Record a fault only for a backend/CPU fault (a unicorn UcError from an
+        # unmapped fetch etc.), not an ordinary harness/model bug (KeyError,
+        # AttributeError, ...). This is a best-effort classification by type: it
+        # excludes the common harness bugs but cannot tell a UcError raised
+        # inside a bp_handler from one raised by firmware execution, so a
+        # handler that itself trips unicorn is still recorded as a fault.
+        if _is_backend_fault(exc):
+            try:
+                fault_pc = backend.read_register("pc")
+            except Exception:  # noqa: BLE001
+                fault_pc = None
+            reached = outcome.reached_main
+            outcome = RunOutcome.from_backend_fault(exc, pc=fault_pc)
+            outcome.reached_main = reached   # a fault after main still reached it
+            record_outcome = True
+        raise
     finally:
         _shutdown()
+        # Persist the firmware-observable outcome next to the MMIO trace, under
+        # the same HAL_MMIO_TRACE opt-in as recording (firmware-as-its-own-oracle),
+        # but only for a run that reached a definite terminal state -- a clean stop
+        # or a backend fault. An abort (SIGINT/SystemExit) or a harness bug leaves
+        # record_outcome False, so a misleading marker is never frozen into a
+        # golden. _shutdown() flushed the recorder, so the db exists when on.
+        if (record_outcome and os.environ.get("HAL_MMIO_TRACE") == "1"
+                and os.path.exists(mmio_db)):
+            try:
+                outcome.persist(mmio_db)
+            except Exception:  # noqa: BLE001 - never block shutdown
+                log.exception("Failed to persist run outcome")
+
+
+def _is_backend_fault(exc: BaseException) -> bool:
+    """True when *exc* is a genuine CPU/backend fault (firmware-observable),
+    not a harness or model bug. unicorn raises ``UcError`` from ``cont()`` on an
+    unmapped fetch or bad access -- that is the firmware faulting. Matched by
+    type name to avoid a hard unicorn import here; extend as other in-process
+    backends surface their own fault types."""
+    return type(exc).__name__ == "UcError"
+
+
+class _ReachWatch:
+    """A one-shot "PC reached *addr*" observer for the dispatch loop.
+
+    ``bp_id`` is the breakpoint the watch armed itself, or ``None`` when *addr*
+    already halts for another reason (an intercept or --snapshot-at). Breakpoints
+    are keyed by address, so arming a second one there would overwrite -- and
+    removing it would delete -- the other owner's breakpoint; in that case the
+    watch rides on the existing halt instead.
+    """
+
+    def __init__(self, addr: int, bp_id: Optional[int],
+                 mask: int = ~1) -> None:
+        self.mask = mask
+        self.addr = addr & mask
+        self.bp_id = bp_id
+        self.hit = False
+
+
+def _bp_mask(backend: "HalBackend") -> int:
+    # The backend's own breakpoint key mask: clears the ARM Thumb bit, but keeps
+    # bit 0 on x86 where odd addresses are real.
+    return getattr(backend, "_bp_addr_mask", ~1)
+
+
+def _arm_reach_watch(backend: "HalBackend", config: Any,
+                     snapshot_addr: Optional[int],
+                     restore: Optional[str] = None) -> Optional[_ReachWatch]:
+    """Arm the ``reached_main`` watch when ``HAL_REACHED_MAIN`` asks for it.
+
+    ``HAL_REACHED_MAIN=1`` watches the ``main`` symbol; any other value is a
+    symbol name or address. An unresolvable target, a ``--restore`` run (which
+    may resume past main), or a backend that cannot remove a breakpoint leaves
+    ``reached_main`` unobserved (omitted) rather than recording a misleading
+    ``False``.
+
+    Opt-in, and it must be set the same way for a golden and its replay: the
+    watch's extra halt-and-resume restarts the backend's instruction chunk, so
+    timer ticks and async IRQ delivery after main can land at different points
+    and the MMIO trace itself can differ from an unwatched run.
+    """
+    spec = os.environ.get("HAL_REACHED_MAIN")
+    if not spec:
+        return None
+    if restore:
+        log.warning("HAL_REACHED_MAIN: ignored with --restore (the snapshot may "
+                    "resume past main); reached_main not instrumented")
+        return None
+    if spec == "1":
+        spec = "main"
+    try:
+        addr = int(spec, 0)
+    except ValueError:
+        addr = config.get_addr_for_symbol(spec)
+    if addr is None:
+        log.warning("HAL_REACHED_MAIN: %r is neither an address nor a known "
+                    "symbol; reached_main not instrumented", spec)
+        return None
+    mask = _bp_mask(backend)
+    key = addr & mask
+    shared = (any((k & mask) == key for k in intercepts.addr2bp_lut)
+              or (snapshot_addr is not None and (snapshot_addr & mask) == key))
+    if shared:
+        return _ReachWatch(addr, None, mask)
+    if not callable(getattr(backend, "remove_breakpoint", None)):
+        log.warning("HAL_REACHED_MAIN: %s cannot remove a breakpoint; "
+                    "reached_main not instrumented", type(backend).__name__)
+        return None
+    return _ReachWatch(addr, backend.set_breakpoint(addr), mask)
 
 
 def _in_process_dispatch_loop(backend: "HalBackend",
                               snapshot_at: Optional[int] = None,
-                              on_snapshot: Optional[Any] = None) -> None:
+                              on_snapshot: Optional[Any] = None,
+                              reach: Optional[_ReachWatch] = None,
+                              on_reach: Optional[Any] = None) -> None:
     """
     Drive any in-process HalBackend (UnicornBackend, GhidraBackend, and
     anything else whose cont() blocks until a breakpoint fires). Read
@@ -1333,10 +1467,25 @@ def _in_process_dispatch_loop(backend: "HalBackend",
     the boot-once workflow). Checked before intercept dispatch, so a
     snapshot address that is also an intercept snapshots instead of running
     the handler.
+
+    reach/on_reach: a one-shot observer (see _arm_reach_watch). On the first
+    halt at reach.addr, call on_reach(backend); if the watch owns its
+    breakpoint, remove it and resume, otherwise fall through to whatever else
+    halts there (snapshot, intercept). Checked first so a snapshot or intercept
+    at the same address still counts as reached.
     """
     backend.cont()  # blocks until first breakpoint
     while True:
-        pc = backend.read_register("pc") & ~1  # mask Thumb bit on ARM
+        raw_pc = backend.read_register("pc")
+        pc = raw_pc & ~1  # mask Thumb bit on ARM
+        if (reach is not None and not reach.hit
+                and (raw_pc & reach.mask) == reach.addr):
+            reach.hit = True
+            on_reach(backend)
+            if reach.bp_id is not None:
+                backend.remove_breakpoint(reach.bp_id)
+                backend.cont()   # bp gone: the instruction at pc just runs
+                continue
         if snapshot_at is not None and pc == (snapshot_at & ~1):
             on_snapshot(backend)
             return

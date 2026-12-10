@@ -48,6 +48,7 @@ from typing import Any, Dict, Optional, Sequence
 
 from halucinator.util.trace_canon import EVENT_FIELDS, CanonicalTrace
 from halucinator.util.trace_diff import TraceDiff, diff_traces
+from halucinator.util.run_outcome import PORTABLE_MARKERS
 
 
 def freeze_golden(
@@ -73,6 +74,7 @@ def check_against_golden(
     region: Optional[str] = None,
     fields: Sequence[str] = EVENT_FIELDS,
     compare_outcome: bool = True,
+    outcome_fields: Optional[Sequence[str]] = None,
 ) -> TraceDiff:
     """Diff a fresh run's database against a blessed golden (regression oracle).
 
@@ -80,10 +82,45 @@ def check_against_golden(
     baseline. A non-``equal`` result is a regression. The golden is the second
     operand so ``first_divergence`` reads as "the run has X where the golden has
     Y".
+
+    Outcome handling has two parts:
+
+      * a symmetric **value comparison** (via :func:`diff_traces`) over the
+        markers both sides recorded, restricted to ``outcome_fields`` if given; and
+      * a one-sided **presence requirement**: the fresh run must reproduce every
+        marker the golden recorded (within that projection). A golden marker the
+        fresh run did not record is a regression, not silently tolerated -- so a
+        run that crashed before persisting, *and* one whose config stopped
+        instrumenting a marker the golden asserts (e.g. ``reached_main``), both
+        fail. This favours catching a real regression over tolerating a
+        configuration drift; an empty golden still imposes nothing (back-compat).
+
+    The default therefore requires and compares the backend-specific
+    ``fault_pc``/``fault_reason`` too, i.e. it assumes the fresh run is on the
+    same backend as the golden. To reuse a golden across backends (or configs),
+    pass ``outcome_fields`` (e.g. :data:`PORTABLE_MARKERS`) so only those markers
+    are required and compared.
     """
     fresh = CanonicalTrace.from_sqlite(db_path, region=region)
     golden = CanonicalTrace.from_json(_read_text(golden_path))
-    return diff_traces(fresh, golden, fields=fields, compare_outcome=compare_outcome)
+    diff = diff_traces(fresh, golden, fields=fields,
+                       compare_outcome=compare_outcome,
+                       outcome_fields=outcome_fields)
+    if compare_outcome and diff.first_divergence is None:
+        # (skip when the access sequences already diverged -- that is reported,
+        # and the presence result would be dead state behind it.)
+        required = set(golden.outcome)
+        if outcome_fields is not None:
+            required &= set(outcome_fields)
+        missing = sorted(required - set(fresh.outcome))
+        if missing:
+            diff.equal = False
+            # (fresh, golden): the fresh side is None meaning "absent". as_markers
+            # never emits a None value, so None here is unambiguously "the fresh
+            # run did not record this marker", not "recorded as None".
+            diff.outcome_diff.update(
+                {k: (None, golden.outcome[k]) for k in missing})
+    return diff
 
 
 def compare_runs(
@@ -92,17 +129,24 @@ def compare_runs(
     region: Optional[str] = None,
     fields: Sequence[str] = EVENT_FIELDS,
     compare_outcome: bool = True,
+    outcome_fields: Optional[Sequence[str]] = PORTABLE_MARKERS,
 ) -> TraceDiff:
     """Diff two runs' databases directly (differential oracle).
 
     Typically the same firmware+model under two independent backends. Callers
     comparing across backends usually project ``pc`` out (pass ``fields`` without
     it) because two engines account for the originating instruction pointer
-    differently even when the MMIO access sequence is identical.
+    differently even when the MMIO access sequence is identical. For the same
+    reason ``outcome_fields`` defaults to :data:`PORTABLE_MARKERS`, so
+    backend-specific markers (``fault_pc``, ``fault_reason``) do not manufacture a
+    divergence when both engines faulted for the same firmware reason; pass
+    ``None`` to compare every marker both runs recorded (still tolerant of a
+    marker only one side recorded -- only shared markers are ever compared).
     """
     a = CanonicalTrace.from_sqlite(db_a, region=region)
     b = CanonicalTrace.from_sqlite(db_b, region=region)
-    return diff_traces(a, b, fields=fields, compare_outcome=compare_outcome)
+    return diff_traces(a, b, fields=fields, compare_outcome=compare_outcome,
+                       outcome_fields=outcome_fields)
 
 
 # -- internals ---------------------------------------------------------------
@@ -174,11 +218,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             action="store_true",
             help="compare access sequences only, not firmware outcome markers",
         )
+        if name == "compare":
+            p.add_argument(
+                "--strict-outcome",
+                action="store_true",
+                help="compare every shared outcome marker, including "
+                "backend-specific ones (default: portable markers only)",
+            )
+        if name == "check":
+            p.add_argument(
+                "--portable-outcome",
+                action="store_true",
+                help="compare only backend-portable outcome markers (for a "
+                "golden reused across backends; default: all the golden recorded)",
+            )
 
     args = parser.parse_args(argv)
 
     if args.cmd == "freeze":
-        outcome = json.loads(args.outcome) if args.outcome else None
+        outcome = None
+        if args.outcome:
+            try:
+                outcome = json.loads(args.outcome)
+            except json.JSONDecodeError as exc:
+                parser.error(f"--outcome is not valid JSON: {exc}")
+            if not isinstance(outcome, dict):
+                parser.error("--outcome must be a JSON object, e.g. '{\"faulted\": false}'")
         trace = freeze_golden(args.db, args.golden, region=args.region, outcome=outcome)
         print(f"froze {len(trace)} events -> {args.golden}")
         return 0
@@ -186,13 +251,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fields = _fields_from_args(args.ignore_pc)
     compare_outcome = not args.ignore_outcome
     if args.cmd == "check":
+        # default (None): require exactly the golden's markers; --portable-outcome
+        # restricts to backend-portable markers for a cross-backend golden.
+        outcome_fields = PORTABLE_MARKERS if args.portable_outcome else None
         diff = check_against_golden(
             args.db, args.golden, region=args.region,
-            fields=fields, compare_outcome=compare_outcome)
+            fields=fields, compare_outcome=compare_outcome,
+            outcome_fields=outcome_fields)
     else:
+        # default: portable markers only (cross-backend); --strict-outcome
+        # compares every shared marker.
+        outcome_fields = None if args.strict_outcome else PORTABLE_MARKERS
         diff = compare_runs(
             args.db_a, args.db_b, region=args.region,
-            fields=fields, compare_outcome=compare_outcome)
+            fields=fields, compare_outcome=compare_outcome,
+            outcome_fields=outcome_fields)
 
     print(diff.summary())
     return 0 if diff.equal else 1

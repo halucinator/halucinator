@@ -85,13 +85,25 @@ def diff_traces(
     b: CanonicalTrace,
     fields: Sequence[str] = EVENT_FIELDS,
     compare_outcome: bool = True,
+    outcome_fields: Optional[Sequence[str]] = None,
 ) -> TraceDiff:
     """Compare ``a`` against ``b`` under the given field projection.
 
     Walks both event sequences in lockstep and stops at the first index where the
     projected events differ, or where one side is shorter. If the access
     sequences match and ``compare_outcome`` is set, the firmware-observable
-    outcome dicts are compared too (keys present in either, values differing).
+    outcome dicts are compared too.
+
+    Outcome comparison is symmetric: only markers present in **both** outcomes
+    are compared, so a marker one side never recorded is "unknown", not a
+    difference. This makes the diff tolerant of asymmetric instrumentation (and
+    of a golden frozen before a marker existed). ``outcome_fields``, when given,
+    restricts the compared markers to that set -- the outcome analogue of
+    projecting ``pc`` out of events, so a cross-backend differential keeps
+    portable markers (``faulted``, ``completed``) while dropping backend-specific
+    ones (``fault_pc``, ``fault_reason``). Requiring that a run reproduce a
+    marker it is *missing* (the regression case for a run that recorded nothing)
+    is a one-sided policy and lives in ``check_against_golden``, not here.
     """
     fields = tuple(fields)
     ea, eb = a.events, b.events
@@ -123,10 +135,16 @@ def diff_traces(
 
     outcome_diff: Dict[str, Tuple[Any, Any]] = {}
     if compare_outcome:
-        for key in set(a.outcome) | set(b.outcome):
-            va, vb = a.outcome.get(key), b.outcome.get(key)
-            if va != vb:
-                outcome_diff[key] = (va, vb)
+        # Compare only markers BOTH sides recorded: a marker one side never
+        # observed is "unknown", not a difference, so this is symmetric and
+        # tolerant of asymmetric instrumentation. ``outcome_fields`` further
+        # restricts the comparison to a projection (e.g. portable markers only).
+        keys = set(a.outcome) & set(b.outcome)
+        if outcome_fields is not None:
+            keys &= set(outcome_fields)
+        for key in keys:
+            if a.outcome[key] != b.outcome[key]:
+                outcome_diff[key] = (a.outcome[key], b.outcome[key])
 
     return TraceDiff(
         equal=not outcome_diff,

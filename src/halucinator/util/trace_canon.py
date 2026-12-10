@@ -44,9 +44,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (Any, Dict, Iterable, List, Mapping, Optional, Sequence,
+                    Tuple)
 
 # Bump when the on-disk shape changes incompatibly. A trace records the version
 # it was written with so a stale golden baseline is detected, not misread.
@@ -57,6 +59,13 @@ SCHEMA_VERSION = 1
 # default but callers may project it out (see ``trace_diff``) when comparing
 # across backends whose instruction accounting differs.
 EVENT_FIELDS: Tuple[str, ...] = ("pc", "addr", "size", "value", "rw")
+
+# A run's firmware-observable outcome (reached-main / faulted / ...) is persisted
+# in this side table of the trace database, one JSON-encoded value per key, so a
+# golden read back from the db is self-describing. Adding the table does not
+# change the JSON golden shape -- ``outcome`` was already part of ``to_dict`` --
+# so no SCHEMA_VERSION bump is needed.
+OUTCOME_TABLE = "run_outcome"
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,11 @@ class CanonicalTrace:
         With ``region`` given, only that catch-all region's rows are read; without
         it, every region is read in global insertion order. The table is opened
         read-only so reading a baseline can never mutate it.
+
+        A :data:`OUTCOME_TABLE` side table, if present, is read into
+        :attr:`outcome`; an explicit ``outcome`` argument takes precedence over
+        the stored values (key by key), so a caller can override or augment what
+        the run recorded.
         """
         uri = f"file:{db_path}?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
@@ -152,8 +166,11 @@ class CanonicalTrace:
                     (region,),
                 )
             rows = cur.fetchall()
+            stored_outcome = _read_outcome(conn)
         finally:
             conn.close()
+        # explicit argument overrides stored values, key by key.
+        effective_outcome = {**stored_outcome, **(outcome or {})}
         # ``from_rows`` re-sorts by seq; for the all-region case we want insertion
         # order preserved, so events are built directly here instead.
         if region is None:
@@ -161,8 +178,8 @@ class CanonicalTrace:
                 MmioEvent(int(pc), int(addr), int(size), int(value), str(rw)).masked()
                 for (_seq, pc, addr, size, value, rw) in rows
             ]
-            return cls(events=events, region=None, outcome=dict(outcome or {}))
-        return cls.from_rows(rows, region=region, outcome=outcome)
+            return cls(events=events, region=None, outcome=effective_outcome)
+        return cls.from_rows(rows, region=region, outcome=effective_outcome)
 
     # -- serialisation -------------------------------------------------------
 
@@ -221,3 +238,73 @@ class CanonicalTrace:
 
     def __len__(self) -> int:
         return len(self.events)
+
+
+# -- outcome side table ------------------------------------------------------
+
+def _read_outcome(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Read the :data:`OUTCOME_TABLE` side table into a dict (empty if absent).
+
+    Values are JSON-decoded. A trace recorded before outcomes existed simply has
+    no such table, which is not an error -- it reads as an empty outcome.
+    """
+    # Detect the table via the schema rather than catching the SELECT's error:
+    # a trace recorded before outcomes simply has no side table (reads as an
+    # empty outcome), while a locked or malformed database raises from the query
+    # below and is surfaced rather than mistaken for "no outcome".
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (OUTCOME_TABLE,)).fetchone()
+    if has_table is None:
+        return {}
+    rows = conn.execute(f"SELECT key, value FROM {OUTCOME_TABLE}").fetchall()
+    out: Dict[str, Any] = {}
+    for key, value in rows:
+        # write_outcome always JSON-encodes, so a decode failure means the side
+        # table was corrupted or written by something else -- surface it rather
+        # than silently comparing an undecoded string against a decoded value.
+        try:
+            out[str(key)] = json.loads(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{OUTCOME_TABLE} value for key {key!r} is not valid JSON: {value!r}"
+            ) from exc
+    return out
+
+
+def write_outcome(db_path: str, outcome: Mapping[str, Any]) -> None:
+    """Persist a run's firmware-observable outcome into its trace database.
+
+    Creates the :data:`OUTCOME_TABLE` side table next to ``mmio_trace`` if needed
+    and upserts each key with its JSON-encoded value. The database is opened
+    read-write, so call this only on a run's *own* database -- never on a blessed
+    golden, which :meth:`CanonicalTrace.from_sqlite` opens read-only.
+
+    The target must already be a trace database -- the file must exist and
+    contain the ``mmio_trace`` table the recorder creates. Persisting into a
+    missing or unrelated path would otherwise leave an orphan database holding
+    only an outcome and no accesses, masking a wrong path or a run that recorded
+    nothing; both are surfaced as a clear error instead.
+    """
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(
+            f"no trace database at {db_path!r}: the recorder created none "
+            f"(or the path is wrong) -- refusing to create an outcome-only database")
+    conn = sqlite3.connect(db_path)
+    try:
+        is_trace_db = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mmio_trace'"
+        ).fetchone()
+        if is_trace_db is None:
+            raise ValueError(
+                f"{db_path!r} has no mmio_trace table -- it is not a trace "
+                f"database; refusing to add an outcome to it")
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {OUTCOME_TABLE} ("
+            "key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany(
+            f"INSERT OR REPLACE INTO {OUTCOME_TABLE}(key, value) VALUES (?, ?)",
+            [(str(k), json.dumps(v)) for k, v in outcome.items()])
+        conn.commit()
+    finally:
+        conn.close()

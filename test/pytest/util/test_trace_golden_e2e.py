@@ -57,6 +57,7 @@ def _run_and_record(db_path: str) -> None:
     from halucinator.backends.hal_backend import MemoryRegion
     from halucinator.backends.unicorn_backend import UnicornBackend
     from halucinator.peripheral_models.auto_model import RecordingPeripheral
+    from halucinator.util.run_outcome import RunOutcome
 
     fw = open(_FW, "rb").read()
     b = UnicornBackend(arch="arm")
@@ -74,13 +75,17 @@ def _run_and_record(db_path: str) -> None:
     b.init()
     b._uc.mem_write(0x0, fw)
     b.set_vtor(0x0)
+    outcome = RunOutcome()
     try:
         b._uc.emu_start(0x0, 0xFFFFFFFF, count=_RUN_COUNT)
-    except unicorn.UcError:
+        outcome.mark_completed(True)   # reached the instruction budget, no fault
+    except unicorn.UcError as exc:
         # a fault is fine: we only need the deterministic prefix of accesses up
-        # to that point, and a fault reproduces at the same place every run.
-        pass
-    periph.shutdown()   # flush + close the sqlite connection
+        # to that point, and a fault reproduces at the same place every run. Its
+        # pc and (stable) reason become firmware-observable outcome markers.
+        outcome = RunOutcome.from_backend_fault(exc, pc=b.read_register("pc"))
+    periph.shutdown()          # flush + close the mmio_trace connection
+    outcome.persist(db_path)   # write the outcome side table into the same db
 
 
 @pytest.fixture(autouse=True)
@@ -103,9 +108,19 @@ def test_recorded_trace_is_reproducible_across_runs(tmp_path):
 
     # the run must actually exercise the peripheral, or the test proves nothing
     assert len(t1) > 5, f"trace too short to be meaningful ({len(t1)} events)"
-    # byte-for-byte reproducible -> a golden frozen from it is stable
-    assert t1.digest() == t2.digest()
-    assert diff_traces(t1, t2).equal
+    # The ACCESS SEQUENCE is byte-for-byte reproducible -- asserted on its own
+    # (outcome excluded) so this claim stands independent of the outcome dimension.
+    assert t1.digest(include_outcome=False) == t2.digest(include_outcome=False)
+    assert diff_traces(t1, t2, compare_outcome=False).equal
+    # The firmware-observable OUTCOME was captured and its backend-invariant
+    # (portable) markers are reproducible. Asserted on the portable markers
+    # rather than the whole dict because the backend-specific fault_pc is the
+    # environment-sensitive dimension -- which is exactly why a checked-in golden
+    # leans on the access sequence and the portable outcome, not fault_pc.
+    from halucinator.util.run_outcome import PORTABLE_MARKERS
+    assert t1.outcome, "run outcome was not recorded"
+    assert ({k: t1.outcome.get(k) for k in PORTABLE_MARKERS}
+            == {k: t2.outcome.get(k) for k in PORTABLE_MARKERS})
 
 
 @pytest.mark.skipif(not os.path.exists(_FW), reason="arm32 test_irq.bin missing")
@@ -114,10 +129,13 @@ def test_golden_freeze_then_check_on_real_run(tmp_path):
     db2 = str(tmp_path / "run2.sqlite")
     golden = str(tmp_path / "golden.json")
 
+    from halucinator.util.run_outcome import PORTABLE_MARKERS
     _run_and_record(db1)
     frozen = freeze_golden(db1, golden)     # bless run #1
     assert len(frozen) > 5
 
     _run_and_record(db2)                    # a fresh run
-    diff = check_against_golden(db2, golden)
+    # Compare on portable outcome markers so the check does not couple to the
+    # environment-sensitive fault_pc (the access sequence carries the weight).
+    diff = check_against_golden(db2, golden, outcome_fields=PORTABLE_MARKERS)
     assert diff.equal, diff.summary()       # regression oracle: no drift
