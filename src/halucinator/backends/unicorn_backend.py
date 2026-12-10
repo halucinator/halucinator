@@ -2687,6 +2687,14 @@ class UnicornBackend(InProcessIrqMixin, ARMHalMixin, HalBackend):
             return
         self._per_bp_hooks[a] = self._uc.hook_add(
             unicorn.UC_HOOK_CODE, self._code_hook, begin=a, end=a)
+        # unicorn compiles a code hook into a block only when it translates
+        # it: a breakpoint on code that already ran was never hit. Drop the
+        # translations of the blocks that contain the address (not the whole
+        # cache), so the next pass re-translates them with the hook.
+        try:
+            self._uc.ctl_remove_cache(a, a + 4)
+        except Exception:  # noqa: BLE001 — older unicorn without ctl
+            pass
 
     def set_breakpoint(self, addr: int, hardware: bool = False,
                        temporary: bool = False) -> int:
